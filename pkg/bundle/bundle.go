@@ -209,6 +209,9 @@ func (b *bundle) reconcileBundle(ctx context.Context, req ctrl.Request) (statusP
 	}
 
 	// Find all old existing target resources.
+	// Cleanup errors are collected and returned after all desired targets are applied,
+	// so a failing cleanup in one namespace does not block syncing the other namespaces.
+	var cleanupErrs []error
 	targetKinds := []target.Kind{target.KindConfigMap}
 	if b.Options.SecretTargetsEnabled {
 		targetKinds = append(targetKinds, target.KindSecret)
@@ -259,8 +262,12 @@ func (b *bundle) reconcileBundle(ctx context.Context, req ctrl.Request) (statusP
 			}
 
 			if _, err := b.targetReconciler.CleanupTarget(ctx, key, &bundle); err != nil {
-				// Failing target cleanup is not considered critical, log error and continue.
 				targetLog.Error(err, "failed to cleanup bundle target")
+				// The target or its namespace is already being removed, so there is nothing to retry.
+				if apierrors.IsNotFound(err) || apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+					continue
+				}
+				cleanupErrs = append(cleanupErrs, fmt.Errorf("failed to clean up %s in namespace %q: %w", kind, t.Namespace, err))
 			}
 		}
 	}
@@ -294,6 +301,25 @@ func (b *bundle) reconcileBundle(ctx context.Context, req ctrl.Request) (statusP
 			// We need to update if any target is synced.
 			needsUpdate = true
 		}
+	}
+
+	if len(cleanupErrs) > 0 {
+		err := errors.Join(cleanupErrs...)
+		b.recorder.Eventf(&bundle, nil, corev1.EventTypeWarning, "CleanupTargetFailed", "SyncFailed", "Failed to clean up targets: %s", err)
+
+		b.setBundleCondition(
+			bundle.Status.Conditions,
+			&statusPatch.Conditions,
+			metav1.Condition{
+				Type:               trustapi.BundleConditionSynced,
+				Status:             metav1.ConditionFalse,
+				Reason:             "CleanupTargetFailed",
+				Message:            fmt.Sprintf("Failed to clean up targets: %s", err),
+				ObservedGeneration: bundle.Generation,
+			},
+		)
+
+		return statusPatch, err
 	}
 
 	if b.setBundleStatusDefaultCAVersion(statusPatch, resolvedBundle.DefaultCAPackageStringID) {
